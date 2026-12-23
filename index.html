@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PostPlain</title>
+  <script src="https://jsdelivr.net"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; color: #111827; background: #f9fafb; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    input, button { padding: 10px 12px; font-size: 15px; border-radius: 8px; border: 1px solid #d1d5db; }
+    input { width: 100%; box-sizing: border-box; margin: 6px 0 10px; }
+    button { background: #111827; color: #fff; border: none; cursor: pointer; margin-right: 8px; }
+    button.secondary { background: #e5e7eb; color: #111827; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #e5e7eb; }
+    .num { text-align: right; }
+    .hidden { display: none; }
+    .msg { font-size: 14px; margin-top: 8px; color: #065f46; }
+    .err { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <h1>PostPlain</h1>
+  <p>Type a plain transaction (for example: <em>Paid rent 500,000 cash</em> or <em>mauzo 120k mpesa</em>), preview Dr/Cr, and post.</p>
+
+  <div id="authCard" class="card">
+    <h3>Sign in or Create Account</h3>
+    <input id="email" type="email" placeholder="you@business.com" />
+    <input id="password" type="password" placeholder="Password (min 6 characters)" />
+    <button onclick="signIn()">Sign in</button>
+    <button class="secondary" onclick="signUp()">Sign up</button>
+    <div id="authMsg" class="msg"></div>
+  </div>
+
+  <div id="appArea" class="hidden">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong id="bizLabel">Business</strong>
+        <button class="secondary" onclick="signOut()">Sign out</button>
+      </div>
+      <div id="bizSetup" class="hidden" style="margin-top:12px;">
+        <input id="bizName" placeholder="Your business name (e.g. Saranga Mini Mart)" />
+        <button onclick="createBusiness()">Create business & starter accounts</button>
+      </div>
+    </div>
+
+    <div id="ledgerArea" class="hidden">
+      <div class="card">
+        <h3>Plain Entry</h3>
+        <input id="rawInput" placeholder="e.g. Paid rent 500k mpesa" />
+        <button onclick="previewEntry()">Preview Dr / Cr</button>
+        <div id="previewBox" style="margin-top:12px;"></div>
+        <div id="postMsg" class="msg"></div>
+      </div>
+
+      <div class="card">
+        <h3>Trial Balance & Profit Summary</h3>
+        <button class="secondary" onclick="loadReports()">Refresh</button>
+        <p id="plSummary" style="font-weight:600;"></p>
+        <table>
+          <thead>
+            <tr><th>Code</th><th>Account</th><th>Type</th><th class="num">Debit</th><th class="num">Credit</th></tr>
+          </thead>
+          <tbody id="tbBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const SUPABASE_URL = 'https://supabase.co';
+    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_honwqe4aLy-DKjW1TJlgdg_bUnFs-gEE';
+    const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+
+    let currentBusiness = null;
+    let accounts = [];
+    let pendingEntry = null;
+
+    function fmt(n) {
+      return Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    }
+
+    function parseAmount(text) {
+      const m = text.toLowerCase().match(/(\d[\d,]*(?:\.\d+)?)\s*(k|m)?\b/);
+      if (!m) return 0;
+      let val = parseFloat(m[1].replace(/,/g, ''));
+      if (m[2] === 'k') val *= 1000;
+      if (m[2] === 'm') val *= 1000000;
+      return Math.round(val * 100) / 100;
+    }
+
+    function detectChannelCode(t) {
+      if (t.includes('mpesa') || t.includes('m-pesa')) return '1030';
+      if (t.includes('mixx') || t.includes('tigo') || t.includes('yas')) return '1040';
+      if (t.includes('airtel')) return '1050';
+      if (t.includes('bank') || t.includes('crdb') || t.includes('nmb')) return '1020';
+      return '1010';
+    }
+
+    function findAccount(code) {
+      return accounts.find(a => a.code === code);
+    }
+
+    function previewEntry() {
+      const raw = document.getElementById('rawInput').value.trim();
+      const t = raw.toLowerCase();
+      const amount = parseAmount(t);
+      const box = document.getElementById('previewBox');
+      document.getElementById('postMsg').textContent = '';
+
+      if (!raw || amount <= 0) {
+        box.innerHTML = '<span class="err">Include an amount (for example: Paid rent 500k cash).</span>';
+        pendingEntry = null;
+        return;
+      }
+
+      const channelCode = detectChannelCode(t);
+      let drCode = '5190';
+      let crCode = channelCode;
+
+      if (t.includes('sale') || t.includes('mauzo') || t.includes('sold')) {
+        drCode = (t.includes('credit') || t.includes('deni') || t.includes('mkopo')) ? '1100' : channelCode;
+        crCode = '4010';
+      } else if (t.includes('rent') || t.includes('kodi')) {
+        drCode = t.includes('prepaid') ? '1300' : '5100';
+      } else if (t.includes('stock') || t.includes('inventory') || t.includes('mzigo')) {
+        drCode = '1200';
+        if (t.includes('credit') || t.includes('deni')) crCode = '2010';
+      } else if (t.includes('salary') || t.includes('salaries') || t.includes('wage') || t.includes('mshahara')) {
+        drCode = '5110';
+      } else if (t.includes('fee') || t.includes('charge') || t.includes('makato')) {
+        drCode = '5140';
+      } else if (t.includes('drawing') || t.includes('matumizi binafsi')) {
+        drCode = '3020';
+      }
+
+      const drAcc = findAccount(drCode);
+      const crAcc = findAccount(crCode);
+      if (!drAcc || !crAcc) {
+        box.innerHTML = '<span class="err">Starter accounts are missing for this business.</span>';
+        return;
+      }
+
+      pendingEntry = {
+        raw_text: raw,
+        lines: [
+          { account_id: drAcc.id, debit: amount, credit: 0 },
+          { account_id: crAcc.id, debit: 0, credit: amount }
+        ]
+      };
+
+      box.innerHTML = `
+        <table>
+          <tr><th>Account</th><th class="num">Debit (TZS)</th><th class="num">Credit (TZS)</th></tr>
+          <tr><td>Dr ${drAcc.code} — ${drAcc.name}</td><td class="num">${fmt(amount)}</td><td class="num">0</td></tr>
+          <tr><td>Cr ${crAcc.code} — ${crAcc.name}</td><td class="num">0</td><td class="num">${fmt(amount)}</td></tr>
+        </table>
+        <button style="margin-top:10px;" onclick="confirmPost()">Confirm & Post</button>
+      `;
+    }
+
+    async function confirmPost() {
+      if (!pendingEntry || !currentBusiness) return;
+      const msg = document.getElementById('postMsg');
+      const today = new Date().toISOString().slice(0, 10);
+      const { error } = await db.rpc('post_balanced_entry', {
+        p_business_id: currentBusiness.id,
+        p_entry_date: today,
+        p_raw_text: pendingEntry.raw_text,
+        p_lines: pendingEntry.lines
+      });
+      if (error) {
+        msg.className = 'msg err';
+        msg.textContent = error.message;
+        return;
+      }
+      msg.className = 'msg';
+      msg.textContent = 'Posted balanced journal entry.';
+      document.getElementById('rawInput').value = '';
+      document.getElementById('previewBox').innerHTML = '';
+      pendingEntry = null;
+      await loadReports();
+    }
+
+    async function signUp() {
+      const email = document.getElementById('email').value.trim();
+      const password = document.getElementById('password').value;
+      const msg = document.getElementById('authMsg');
+      const { error } = await db.auth.signUp({ email, password });
+      msg.className = error ? 'msg err' : 'msg';
+      msg.textContent = error ? error.message : 'Account created. Check email if confirmation is enabled, or click Sign in.';
+    }
+
+    async function signIn() {
+      const email = document.getElementById('email').value.trim();
+      const password = document.getElementById('password').value;
+      const msg = document.getElementById('authMsg');
+      const { error } = await db.auth.signInWithPassword({ email, password });
+      if (error) {
+        msg.className = 'msg err';
+        msg.textContent = error.message;
+        return;
+      }
+      await boot();
+    }
+
+    async function signOut() {
+      await db.auth.signOut();
+      location.reload();
+    }
+
+    async function createBusiness() {
+      const name = document.getElementById('bizName').value.trim();
+      if (!name) return;
+      const { data: { user } } = await db.auth.getUser();
+      const { data, error } = await db
+        .from('businesses')
+        .insert({ owner_id: user.id, name, currency: 'TZS' })
+        .select()
+        .single();
+      if (error) return alert(error.message);
+      await db.rpc('seed_default_accounts', { p_business_id: data.id });
+      await boot();
+    }
+
+    async function loadReports() {
+      if (!currentBusiness) return;
+      const { data: accs } = await db.from('accounts').select('*').eq('business_id', currentBusiness.id).order('code');
+      accounts = accs || [];
+      const { data: rows } = await db.from('trial_balance').select('*').eq('business_id', currentBusiness.id).order('code');
+      const tbody = document.getElementById('tbBody');
+      tbody.innerHTML = '';
+      let income = 0;
+      let expense = 0;
+      (rows || []).forEach(r => {
+        if (r.type === 'income') income += Number(r.total_credit) - Number(r.total_debit);
+        if (r.type === 'expense') expense += Number(r.total_debit) - Number(r.total_credit);
+        if (Number(r.total_debit) === 0 && Number(r.total_credit) === 0) return;
+        tbody.innerHTML += `<tr><td>${r.code}</td><td>${r.name}</td><td>${r.type}</td><td class="num">${fmt(r.total_debit)}</td><td class="num">${fmt(r.total_credit)}</td></tr>`;
+      });
